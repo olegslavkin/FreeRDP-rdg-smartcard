@@ -296,11 +296,11 @@ static BOOL build_pkinit_args(NCRYPT_PROV_HANDLE provider, SmartcardCertInfo* sc
 
 	if (certId && *certId)
 		return (winpr_asprintf(&scCert->pkinitArgs, &size,
-		                       "PKCS11:module_name=%s:slotid=%" PRIu16 ":certid=%s", pkModule,
-		                       (UINT16)scCert->slotId, certId) > 0);
+		                       "PKCS11:module_name=%s:slotid=%" PRIu32 ":certid=%s", pkModule,
+		                       scCert->slotId, certId) > 0);
 
-	return (winpr_asprintf(&scCert->pkinitArgs, &size, "PKCS11:module_name=%s:slotid=%" PRIu16,
-	                       pkModule, (UINT16)scCert->slotId) > 0);
+	return (winpr_asprintf(&scCert->pkinitArgs, &size, "PKCS11:module_name=%s:slotid=%" PRIu32,
+	                       pkModule, scCert->slotId) > 0);
 }
 #endif /* _WIN32 */
 
