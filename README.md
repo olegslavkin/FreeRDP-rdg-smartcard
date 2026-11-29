@@ -31,18 +31,8 @@ The smart card extended authentication is implemented in
 The client certificate and private key are loaded from PKCS#11 through the OpenSSL 3
 `pkcs11` provider (`OSSL_STORE`), so any PKCS#11 module and certificate can be used.
 
-## Patch series
-
-The changes are also available as plain patches in [patches/](patches/):
-
-| Patch | Area |
-| --- | --- |
-| `0001-rdg-http-extended-auth-sc.patch` | `libfreerdp/core/gateway/rdg.c` — SC extended auth implementation |
-| `0002-smartcardlogon-slotid-32bit.patch` | `libfreerdp/core/smartcardlogon.c` — 32-bit slot id in PKINIT arguments |
-| `0003-ncrypt-pkcs11-token-access.patch` | `winpr/libwinpr/ncrypt/ncrypt_pkcs11.c` — JaCarta/PKCS#11 fixes |
-
-Base: upstream `master` at `81515ba76`; the series was developed and tested against
-FreeRDP `3.33.1` as well.
+Based on upstream `master` at `81515ba76`; the changes were developed and tested
+against FreeRDP `3.33.1` as well.
 
 ## Building
 
