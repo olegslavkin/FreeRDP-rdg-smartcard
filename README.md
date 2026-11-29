@@ -1,53 +1,101 @@
-# FreeRDP: A Remote Desktop Protocol Implementation
+# FreeRDP with RD Gateway HTTP Extended Auth SC (smart card)
 
-FreeRDP is a free implementation of the Remote Desktop Protocol (RDP), released under the Apache license.
-Enjoy the freedom of using your software wherever you want, the way you want it, in a world where
-interoperability can finally liberate your computing experience.
+This is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) that adds support for the
+RD Gateway **HTTP Extended Auth SC** authentication method
+(`HTTP_EXTENDED_AUTH_SC = 0x01`), used by RD Gateway deployments that require smart card
+logon.
 
-## Code Quality Status
+The original upstream README is kept in [README.upstream.md](README.upstream.md).
 
-[![abi-checker](https://github.com/FreeRDP/FreeRDP/actions/workflows/abi-checker.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/abi-checker.yml)
-[![clang-tidy-review](https://github.com/FreeRDP/FreeRDP/actions/workflows/clang-tidy.yml/badge.svg?event=pull_request_target)](https://github.com/FreeRDP/FreeRDP/actions/workflows/clang-tidy.yml)
-[![CodeQL](https://github.com/FreeRDP/FreeRDP/actions/workflows/codeql-analysis.yml/badge.svg?branch=master)](https://github.com/FreeRDP/FreeRDP/actions/workflows/codeql-analysis.yml)
-[![mingw-builder](https://github.com/FreeRDP/FreeRDP/actions/workflows/mingw.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/mingw.yml)
-[![macos-builder](https://github.com/FreeRDP/FreeRDP/actions/workflows/macos.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/macos.yml)
-[![[arm,ppc,ricsv] architecture builds](https://github.com/FreeRDP/FreeRDP/actions/workflows/alt-architectures.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/alt-architectures.yml)
-[![[freebsd] architecture builds](https://github.com/FreeRDP/FreeRDP/actions/workflows/freebsd.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/freebsd.yml)
-[![coverity](https://scan.coverity.com/projects/616/badge.svg)](https://scan.coverity.com/projects/freerdp)
+## What is added
 
-## Resources
+The smart card extended authentication is implemented in
+`libfreerdp/core/gateway/rdg.c`:
 
-Project website: https://www.freerdp.com/
+1. The RDG handshake requests `HTTP_EXTENDED_AUTH_SC` and the HTTP request carries the
+   `RDG-Auth-Scheme: SMARTCARD` header; the transport is the RDG WebSocket
+   (`/remoteDesktopGateway/`, `101 Switching Protocols`).
+2. Inside the WebSocket, client and gateway exchange `PKT_TYPE_EXTENDED_AUTH_MSG`
+   packets (`errorCode u32`, `tokenLen u16`, token) whose token is a TLS record:
+   - client `ClientHello`;
+   - gateway `ServerHello`, `Certificate`, `ServerKeyExchange`,
+     `CertificateRequest`, `ServerHelloDone`;
+   - client `Certificate` (smart card certificate and chain), `ClientKeyExchange`,
+     `CertificateVerify` (signed by the card), `Finished`.
+3. After the TLS handshake the client sends a NUL-terminated UTF-16LE binding token
+   `"{RDG-Connection-Id}:{container GUID}"` and waits for the gateway's empty
+   extended-auth packet (authentication acknowledged).
+4. The regular RDG tunnel creation (`TUNNEL_CREATE`, `TUNNEL_AUTH`,
+   `CHANNEL_CREATE`) then follows.
 
-Issue tracker: https://github.com/FreeRDP/FreeRDP/issues
+The client certificate and private key are loaded from PKCS#11 through the OpenSSL 3
+`pkcs11` provider (`OSSL_STORE`), so any PKCS#11 module and certificate can be used.
 
-Sources: https://github.com/FreeRDP/FreeRDP/
+## Patch series
 
-Downloads: https://pub.freerdp.com/releases/
+The changes are also available as plain patches in [patches/](patches/):
 
-Wiki: https://github.com/FreeRDP/FreeRDP/wiki
+| Patch | Area |
+| --- | --- |
+| `0001-rdg-http-extended-auth-sc.patch` | `libfreerdp/core/gateway/rdg.c` — SC extended auth implementation |
+| `0002-smartcardlogon-slotid-32bit.patch` | `libfreerdp/core/smartcardlogon.c` — 32-bit slot id in PKINIT arguments |
+| `0003-ncrypt-pkcs11-token-access.patch` | `winpr/libwinpr/ncrypt/ncrypt_pkcs11.c` — JaCarta/PKCS#11 fixes |
 
-API documentation: https://pub.freerdp.com/api/
+Base: upstream `master` at `81515ba76`; the series was developed and tested against
+FreeRDP `3.33.1` as well.
 
-Security policy: https://github.com/FreeRDP/FreeRDP/security/policy
+## Building
 
-FAQ: https://github.com/FreeRDP/FreeRDP/wiki/FAQ
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/freerdp-rdg-smartcard" \
+  -DWITH_SERVER=OFF -DWITH_WAYLAND=OFF -DWITH_FFMPEG=OFF -DWITH_CUPS=OFF \
+  -DWITH_FUSE=OFF -DWITH_SYSTEMD=OFF -DWITH_AAD=OFF -DWITH_JSON_DISABLED=ON \
+  -DWITH_PKCS11=ON -DWITH_PCSC=ON -DWITH_SMARTCARD_PCSC=ON -DWITH_KRB5=ON
+cmake --build build -j"$(nproc)"
+cmake --install build
+```
 
-### Contact
+Required: OpenSSL 3 with the `pkcs11` provider, p11-kit, pcsc-lite/pcscd and MIT krb5
+with the `krb5-pkinit` plugin.
 
-* Matrix room : `#FreeRDP:matrix.org` (main)
-  * IRC channel : `#freerdp @ irc.oftc.net` (bridged)
-* Mailing list: https://lists.sourceforge.net/lists/listinfo/freerdp-devel
+## Enabling the feature (prototype)
 
-## Microsoft Open Specifications
+The prototype is controlled by environment variables (to be turned into FreeRDP
+settings/CLI options):
 
-Information regarding the Microsoft Open Specifications can be found at:
-https://www.microsoft.com/openspecifications/
+| Variable | Meaning |
+| --- | --- |
+| `FREERDP_RDG_SC=1` | enable `HTTP_EXTENDED_AUTH_SC` |
+| `FREERDP_RDG_SC_MODULE` | PKCS#11 module used for the inner TLS handshake |
+| `FREERDP_RDG_SC_URI` | PKCS#11 URI of the client certificate (`...;type=cert`) |
+| `FREERDP_RDG_SC_GUID` | key container GUID used in the binding token |
+| `FREERDP_RDG_SC_PIN` | smart card PIN (otherwise `systemd-ask-password`) |
 
-A list of reference documentation is maintained here:
-https://github.com/FreeRDP/FreeRDP/wiki/Reference-Documentation
+For the connection to the target, the regular `/smartcard-logon` PKINIT options can be
+used together with a krb5 configuration that points to the RD Gateway KDC proxy.
 
-## Compilation
+## Known limitations / TODO
 
-Instructions on how to get started compiling FreeRDP can be found on the wiki:
-https://github.com/FreeRDP/FreeRDP/wiki/Compilation
+- The binding token requires the smart card key container GUID; it is not derivable
+  from PKCS#11 yet and must be supplied (or read from the Windows certificate store,
+  where the minidriver generates it).
+- Environment-variable gating and the `systemd-ask-password` prompt are prototypes;
+  they should become FreeRDP settings/CLI options with the standard authentication
+  callback.
+- The inner TLS handshake uses `SSL_VERIFY_NONE`; the outer TLS connection to the
+  gateway is verified separately.
+- RD Connection Broker redirection is not implemented; connect to the real session
+  host when the profile points to a broker.
+- Auto-logon in the target session relies on Windows `CERT_CREDENTIAL_INFO`
+  marshalling (`CredMarshalCredential`), which exists only in the `_WIN32` build; on
+  Linux the user logs on with the redirected smart card at the session logon screen.
+- Some corporate KDC deployments sign PKINIT CMS data with SHA-1; OpenSSL may need
+  `rh-allow-sha1-signatures = yes`.
+- `kdc-url` currently overrides `pkinit_kdc_hostname` with the proxy name; a full krb5
+  configuration can be used instead.
+
+## License
+
+The patches keep the upstream Apache-2.0 license.

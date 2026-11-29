@@ -1,0 +1,190 @@
+--- a/winpr/libwinpr/ncrypt/ncrypt_pkcs11.c
++++ b/winpr/libwinpr/ncrypt/ncrypt_pkcs11.c
+@@ -29,6 +29,10 @@
+ #include "../log.h"
+ #include "ncrypt.h"
+ 
++#ifndef _WIN32
++#include <dlfcn.h>
++#endif
++
+ /* https://github.com/latchset/pkcs11-headers/blob/main/public-domain/3.1/pkcs11.h */
+ #include "pkcs11-headers/pkcs11.h"
+ 
+@@ -46,6 +50,7 @@
+ 	HANDLE library;
+ 	CK_FUNCTION_LIST_PTR p11;
+ 	char* modulePath;
++	BOOL initializedByUs;
+ } NCryptP11ProviderHandle;
+ 
+ /** @brief a handle returned by NCryptOpenKey */
+@@ -182,10 +187,12 @@
+ 
+ 	if (provider)
+ 	{
+-		if (provider->p11 && provider->p11->C_Finalize)
++		if (provider->initializedByUs && provider->p11 && provider->p11->C_Finalize)
++		{
+ 			rv = provider->p11->C_Finalize(nullptr);
+-		if (rv != CKR_OK)
+-			WLog_WARN(TAG, "C_Finalize failed with %s [0x%08lx]", CK_RV_error_string(rv), rv);
++			if (rv != CKR_OK)
++				WLog_WARN(TAG, "C_Finalize failed with %s [0x%08lx]", CK_RV_error_string(rv), rv);
++		}
+ 
+ 		free(provider->modulePath);
+ 
+@@ -444,6 +451,84 @@
+ 	                      "%s for slot #%lu(%lu), rv=%s", msg, index, slot, CK_RV_error_string(rv));
+ }
+ 
++static BOOL key_id_exists(const P11EnumKeysState* state, CK_SLOT_ID slotId, const CK_BYTE* id,
++                          CK_ULONG idLen)
++{
++	for (CK_ULONG i = 0; i < state->nKeys; i++)
++	{
++		const NCryptKeyEnum* key = &state->keys[i];
++		if ((key->slotId == slotId) && (key->idLen == idLen) &&
++		    (memcmp(key->id, id, idLen) == 0))
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* Some tokens (JaCarta) expose no CKO_PUBLIC_KEY objects but do expose X.509
++ * certificates with CKA_ID.  Synthesize key entries from those certificates;
++ * the private key is found later by MIT krb5 PKINIT after C_Login. */
++static CK_RV collect_certificates_as_keys(NCryptP11ProviderHandle* provider,
++                                          P11EnumKeysState* state, CK_SESSION_HANDLE session,
++                                          CK_SLOT_ID slotId, const CK_SLOT_INFO* slotInfo)
++{
++	CK_OBJECT_CLASS cls = CKO_CERTIFICATE;
++	CK_ATTRIBUTE filter[] = { { CKA_CLASS, &cls, sizeof(cls) } };
++	CK_OBJECT_HANDLE objects[MAX_KEYS_PER_SLOT] = WINPR_C_ARRAY_INIT;
++	CK_ULONG nobjects = 0;
++	CK_RV rv = provider->p11->C_FindObjectsInit(session, filter, ARRAYSIZE(filter));
++	if (rv != CKR_OK)
++		return rv;
++
++	rv = provider->p11->C_FindObjects(session, objects, ARRAYSIZE(objects), &nobjects);
++	if (rv == CKR_OK)
++	{
++		for (CK_ULONG j = 0; (j < nobjects) && (state->nKeys < ARRAYSIZE(state->keys)); j++)
++		{
++			NCryptKeyEnum* key = &state->keys[state->nKeys];
++			CK_OBJECT_CLASS oclass = 0;
++			CK_CERTIFICATE_TYPE ctype = 0;
++			CK_ATTRIBUTE aclass = { CKA_CLASS, &oclass, sizeof(oclass) };
++			CK_ATTRIBUTE atype = { CKA_CERTIFICATE_TYPE, &ctype, sizeof(ctype) };
++
++			if ((provider->p11->C_GetAttributeValue(session, objects[j], &aclass, 1) !=
++			     CKR_OK) ||
++			    (oclass != CKO_CERTIFICATE))
++				continue;
++			/* CKA_CERTIFICATE_TYPE is optional; accept X.509 or a module that cannot report it. */
++			if ((provider->p11->C_GetAttributeValue(session, objects[j], &atype, 1) ==
++			     CKR_OK) &&
++			    (ctype != CKC_X_509))
++				continue;
++
++			memset(key, 0, sizeof(*key));
++			CK_ATTRIBUTE aid = { CKA_ID, key->id, sizeof(key->id) };
++			CK_ATTRIBUTE alabel = { CKA_LABEL, key->keyLabel, sizeof(key->keyLabel) - 1 };
++
++			if (provider->p11->C_GetAttributeValue(session, objects[j], &aid, 1) != CKR_OK)
++				continue;
++			if ((aid.ulValueLen == 0) || (aid.ulValueLen == CK_UNAVAILABLE_INFORMATION) ||
++			    (aid.ulValueLen > sizeof(key->id)))
++				continue;
++			key->idLen = aid.ulValueLen;
++
++			if (key_id_exists(state, slotId, key->id, key->idLen))
++				continue;
++
++			if (provider->p11->C_GetAttributeValue(session, objects[j], &alabel, 1) != CKR_OK)
++				key->keyLabel[0] = '\0';
++
++			key->slotId = slotId;
++			key->slotInfo = *slotInfo;
++			/* Certificates have no CKA_KEY_TYPE; the algid is informational only. */
++			key->keyType = CKK_RSA;
++			state->nKeys++;
++		}
++	}
++
++	CK_RV frv = provider->p11->C_FindObjectsFinal(session);
++	return (rv != CKR_OK) ? rv : frv;
++}
++
+ WINPR_ATTR_NODISCARD
+ static SECURITY_STATUS collect_keys(NCryptP11ProviderHandle* provider, P11EnumKeysState* state)
+ {
+@@ -578,6 +663,13 @@
+ 		rv = p11->C_FindObjectsFinal(session);
+ 		if (rv != CKR_OK)
+ 			loge(TAG, "error during C_FindObjectsFinal", rv, i, state->slots[i]);
++		else
++		{
++			rv = collect_certificates_as_keys(provider, state, session, state->slots[i],
++			                                  &slotInfo);
++			if (rv != CKR_OK)
++				loge(TAG, "error collecting certificates", rv, i, state->slots[i]);
++		}
+ 	cleanup_FindObjectsInit:
+ 		WINPR_ASSERT(p11->C_CloseSession);
+ 		rv = p11->C_CloseSession(session);
+@@ -1523,11 +1615,20 @@
+ 	WINPR_ASSERT(ret->p11);
+ 	WINPR_ASSERT(ret->p11->C_Initialize);
+ 	rv = ret->p11->C_Initialize(nullptr);
+-	if (rv != CKR_OK)
++	if (rv == CKR_CRYPTOKI_ALREADY_INITIALIZED)
++	{
++		/* Another consumer (for example the OpenSSL PKCS#11 provider used for the
++		 * RD Gateway smart card handshake) initialized the module already. Keep it
++		 * initialized and do not finalize it when this handle is released. */
++		ret->initializedByUs = FALSE;
++	}
++	else if (rv != CKR_OK)
+ 	{
+ 		status = NTE_PROVIDER_DLL_FAIL;
+ 		goto fail;
+ 	}
++	else
++		ret->initializedByUs = TRUE;
+ 
+ 	*phProvider = (NCRYPT_PROV_HANDLE)ret;
+ 
+@@ -1537,6 +1638,22 @@
+ 	return status;
+ }
+ 
++static HANDLE p11_load_module(const char* path)
++{
++#if !defined(_WIN32) && defined(RTLD_DEEPBIND) && defined(RTLD_NODELETE)
++	/* Bind the module's own libpcsclite instead of WinPR's exported SCard shim.
++	 * NODELETE keeps that binding for MIT PKINIT's later plain dlopen(). */
++	void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND | RTLD_NODELETE);
++	if (!lib)
++		WLog_WARN(TAG, "dlopen('%s') failed: %s", path, dlerror());
++	else
++		WLog_DBG(TAG, "loaded '%s' with RTLD_DEEPBIND|RTLD_NODELETE", path);
++	return (HANDLE)lib;
++#else
++	return LoadLibrary(path);
++#endif
++}
++
+ SECURITY_STATUS NCryptOpenP11StorageProviderEx(NCRYPT_PROV_HANDLE* phProvider,
+                                                WINPR_ATTR_UNUSED LPCWSTR pszProviderName,
+                                                WINPR_ATTR_UNUSED DWORD dwFlags, LPCSTR* modulePaths)
+@@ -1553,7 +1670,7 @@
+ 	while (*modulePaths)
+ 	{
+ 		const char* modulePath = *modulePaths++;
+-		HANDLE library = LoadLibrary(modulePath);
++		HANDLE library = p11_load_module(modulePath);
+ 		typedef CK_RV (*c_get_function_list_t)(CK_FUNCTION_LIST_PTR_PTR);
+ 		NCryptP11ProviderHandle* provider = nullptr;
+ 

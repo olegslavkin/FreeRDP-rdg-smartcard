@@ -1,0 +1,670 @@
+--- a/libfreerdp/core/gateway/rdg.c
++++ b/libfreerdp/core/gateway/rdg.c
+@@ -31,6 +31,7 @@
+ #include <winpr/print.h>
+ #include <winpr/stream.h>
+ #include <winpr/winsock.h>
++#include <winpr/rpc.h>
+ #include <winpr/cred.h>
+ 
+ #include <freerdp/log.h>
+@@ -47,6 +48,13 @@
+ #include "rpc_fault.h"
+ #include "../utils.h"
+ 
++#include <stdio.h>
++
++#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
++#include <openssl/store.h>
++#include <openssl/provider.h>
++#endif
++
+ #define TAG FREERDP_TAG("core.gateway.rdg")
+ 
+ #define AUTH_PKG NEGO_SSP_NAME
+@@ -117,6 +125,17 @@
+ 	websocket_context* websocket;
+ } rdg_http_encoding_context;
+ 
++/* Client side state for the smart card extended authentication: a TLS client
++ * handshake carried inside RDG extended authentication packets. */
++typedef struct rdg_sc_tls
++{
++	SSL_CTX* ctx;
++	SSL* ssl;
++	BIO* rbio;
++	BIO* wbio;
++	BOOL handshakeDone;
++} rdg_sc_tls;
++
+ struct rdp_rdg
+ {
+ 	rdpContext* context;
+@@ -137,6 +156,8 @@
+ 	rdg_http_encoding_context transferEncoding;
+ 
+ 	SmartcardCertInfo* smartcard;
++	rdg_sc_tls* scTls;
++	char* rdgConnectionId;
+ 	wLog* log;
+ 
+ 	/* The header of the next packet, as much of it as has arrived: a read that would block returns
+@@ -588,6 +609,8 @@
+ 	}
+ 
+ 	Stream_SealLength(s);
++	WLog_Print(rdg->log, WLOG_DEBUG, "RDG sending tunnel create request (%" PRIu32 " bytes)",
++	           packetSize);
+ 	status = rdg_write_packet(rdg, s);
+ 
+ fail:
+@@ -602,6 +625,515 @@
+ 	return status;
+ }
+ 
++#define RDG_SC_ENV_ENABLE "FREERDP_RDG_SC"
++#define RDG_SC_ENV_URI "FREERDP_RDG_SC_URI"
++#define RDG_SC_ENV_MODULE "FREERDP_RDG_SC_MODULE"
++#define RDG_SC_ENV_PIN "FREERDP_RDG_SC_PIN"
++
++static BOOL rdg_sc_enabled(void)
++{
++	const char* value = getenv(RDG_SC_ENV_ENABLE);
++	return value && (value[0] != '\0') && (value[0] != '0');
++}
++
++#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
++
++static void rdg_sc_tls_free(rdg_sc_tls* sc)
++{
++	if (!sc)
++		return;
++
++	/* SSL_free also frees the BIOs attached with SSL_set_bio */
++	if (sc->ssl)
++		SSL_free(sc->ssl);
++	if (sc->ctx)
++		SSL_CTX_free(sc->ctx);
++	free(sc);
++}
++
++static char* rdg_sc_read_pin(void)
++{
++	const char* env = getenv(RDG_SC_ENV_PIN);
++	if (env && (env[0] != '\0'))
++		return _strdup(env);
++
++	FILE* pipe = popen("systemd-ask-password --timeout=0 'JaCarta PIN' 2>/dev/null", "r");
++	if (pipe)
++	{
++		char buffer[256] = { 0 };
++		char* result = nullptr;
++		if (fgets(buffer, sizeof(buffer), pipe))
++		{
++			size_t len = strcspn(buffer, "\r\n");
++			buffer[len] = '\0';
++			if (len > 0)
++				result = _strdup(buffer);
++		}
++		pclose(pipe);
++		if (result)
++			return result;
++	}
++
++	/* Fall back to the controlling terminal (no password agent available) */
++	FILE* tty = fopen("/dev/tty", "r+");
++	if (!tty)
++		return nullptr;
++
++	char buffer[256] = { 0 };
++	char* result = nullptr;
++	fputs("JaCarta PIN: ", tty);
++	fflush(tty);
++	if (fgets(buffer, sizeof(buffer), tty))
++	{
++		size_t len = strcspn(buffer, "\r\n");
++		buffer[len] = '\0';
++		if (len > 0)
++			result = _strdup(buffer);
++	}
++	fclose(tty);
++	return result;
++}
++
++static char* rdg_sc_build_key_uri(const char* certUri, const char* pin)
++{
++	const char typeCert[] = ";type=cert";
++	const char typeKey[] = ";type=private";
++	const char objectParam[] = "object=";
++	const char pinMarker[] = ";pin-value=";
++	char* tmp = nullptr;
++	char* uri = nullptr;
++	char* obj = nullptr;
++	char* pos = nullptr;
++	const size_t pinLen = pin ? strlen(pin) : 0;
++	const size_t extra = pinLen ? pinLen + sizeof(pinMarker) : 0;
++
++	/* Drop the object= parameter: the certificate object label is not
++	 * necessarily the private key object label. */
++	tmp = _strdup(certUri);
++	if (!tmp)
++		return nullptr;
++
++	obj = strstr(tmp, objectParam);
++	if (obj)
++	{
++		char* end = strchr(obj, ';');
++		if (end)
++			memmove(obj, end + 1, strlen(end + 1) + 1);
++		else
++			*obj = '\0';
++	}
++
++	pos = strstr(tmp, typeCert);
++	const size_t baseLen = pos ? (size_t)(pos - tmp) : strlen(tmp);
++	const size_t suffixLen = pos ? strlen(pos + strlen(typeCert)) : 0;
++	uri = (char*)calloc(1, baseLen + sizeof(typeKey) + suffixLen + extra + 1);
++	if (!uri)
++	{
++		free(tmp);
++		return nullptr;
++	}
++
++	memcpy(uri, tmp, baseLen);
++	strcat(uri, typeKey);
++	if (pos)
++		strcat(uri, pos + strlen(typeCert));
++	if (pin)
++	{
++		strcat(uri, pinMarker);
++		strcat(uri, pin);
++	}
++
++	free(tmp);
++	return uri;
++}
++
++static X509* rdg_sc_load_cert(const char* uri)
++{
++	X509* cert = nullptr;
++	OSSL_STORE_CTX* ctx = OSSL_STORE_open(uri, nullptr, nullptr, nullptr, nullptr);
++	if (!ctx)
++		return nullptr;
++
++	while (!OSSL_STORE_eof(ctx))
++	{
++		OSSL_STORE_INFO* info = OSSL_STORE_load(ctx);
++		if (!info)
++			break;
++
++		if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT)
++			cert = OSSL_STORE_INFO_get1_CERT(info);
++
++		OSSL_STORE_INFO_free(info);
++
++		if (cert)
++			break;
++	}
++
++	OSSL_STORE_close(ctx);
++	return cert;
++}
++
++static EVP_PKEY* rdg_sc_load_key(const char* uri)
++{
++	EVP_PKEY* key = nullptr;
++	OSSL_STORE_CTX* ctx = OSSL_STORE_open(uri, nullptr, nullptr, nullptr, nullptr);
++	if (!ctx)
++		return nullptr;
++
++	while (!OSSL_STORE_eof(ctx))
++	{
++		OSSL_STORE_INFO* info = OSSL_STORE_load(ctx);
++		if (!info)
++			break;
++
++		if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY)
++			key = OSSL_STORE_INFO_get1_PKEY(info);
++
++		OSSL_STORE_INFO_free(info);
++
++		if (key)
++			break;
++	}
++
++	OSSL_STORE_close(ctx);
++	return key;
++}
++
++static void rdg_sc_add_chain(SSL* ssl, X509* leaf)
++{
++	OSSL_STORE_CTX* ctx = nullptr;
++
++	if (!ssl || !leaf)
++		return;
++
++	ctx = OSSL_STORE_open("pkcs11:", nullptr, nullptr, nullptr, nullptr);
++	if (!ctx)
++		return;
++
++	while (!OSSL_STORE_eof(ctx))
++	{
++		OSSL_STORE_INFO* info = OSSL_STORE_load(ctx);
++		if (!info)
++			break;
++
++		if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT)
++		{
++			X509* cert = OSSL_STORE_INFO_get1_CERT(info);
++			if (cert && (X509_NAME_cmp(X509_get_subject_name(cert),
++			                           X509_get_subject_name(leaf)) != 0))
++				SSL_add1_chain_cert(ssl, cert);
++			X509_free(cert);
++		}
++
++		OSSL_STORE_INFO_free(info);
++	}
++
++	OSSL_STORE_close(ctx);
++}
++
++static BOOL rdg_sc_init(rdpRdg* rdg)
++{
++	const char* certUri = getenv(RDG_SC_ENV_URI);
++	const char* module = getenv(RDG_SC_ENV_MODULE);
++	rdg_sc_tls* sc = nullptr;
++	X509* cert = nullptr;
++	EVP_PKEY* key = nullptr;
++	char* pin = nullptr;
++	char* keyUri = nullptr;
++	BOOL rc = FALSE;
++
++	if (!certUri || (certUri[0] == '\0'))
++	{
++		WLog_Print(rdg->log, WLOG_ERROR, "%s is not set", RDG_SC_ENV_URI);
++		return FALSE;
++	}
++
++	if (!module || (module[0] == '\0'))
++		module = getenv("JACARTA_PKCS11");
++	if (module && (module[0] != '\0'))
++		(void)setenv("PKCS11_PROVIDER_MODULE", module, 1);
++
++	(void)OSSL_PROVIDER_load(nullptr, "default");
++	if (!OSSL_PROVIDER_load(nullptr, "pkcs11"))
++	{
++		WLog_Print(rdg->log, WLOG_ERROR, "Failed to load OpenSSL pkcs11 provider");
++		return FALSE;
++	}
++
++	pin = rdg_sc_read_pin();
++	WLog_Print(rdg->log, WLOG_DEBUG, "RDG SC: token PIN %s",
++	           pin ? "obtained" : "NOT obtained");
++	keyUri = rdg_sc_build_key_uri(certUri, pin);
++	cert = rdg_sc_load_cert(certUri);
++	key = keyUri ? rdg_sc_load_key(keyUri) : nullptr;
++
++	if (pin)
++	{
++		OPENSSL_cleanse(pin, strlen(pin));
++		free(pin);
++	}
++	free(keyUri);
++
++	if (!cert)
++	{
++		char error[256] = { 0 };
++		ERR_error_string_n(ERR_get_error(), error, sizeof(error));
++		WLog_Print(rdg->log, WLOG_ERROR, "Failed to load smart card certificate: %s", error);
++	}
++	if (!key)
++	{
++		char error[256] = { 0 };
++		ERR_error_string_n(ERR_get_error(), error, sizeof(error));
++		WLog_Print(rdg->log, WLOG_ERROR, "Failed to load smart card private key: %s", error);
++	}
++
++	if (!cert || !key)
++		goto fail;
++
++	sc = (rdg_sc_tls*)calloc(1, sizeof(rdg_sc_tls));
++	if (!sc)
++		goto fail;
++
++	sc->ctx = SSL_CTX_new(TLS_client_method());
++	if (!sc->ctx)
++		goto fail;
++
++	SSL_CTX_set_verify(sc->ctx, SSL_VERIFY_NONE, nullptr);
++	sc->ssl = SSL_new(sc->ctx);
++	if (!sc->ssl)
++		goto fail;
++
++	sc->rbio = BIO_new(BIO_s_mem());
++	sc->wbio = BIO_new(BIO_s_mem());
++	if (!sc->rbio || !sc->wbio)
++		goto fail;
++
++	SSL_set_bio(sc->ssl, sc->rbio, sc->wbio);
++
++	if (SSL_use_certificate(sc->ssl, cert) != 1)
++		goto fail;
++
++	rdg_sc_add_chain(sc->ssl, cert);
++
++	if (SSL_use_PrivateKey(sc->ssl, key) != 1)
++		goto fail;
++
++	const char* hostname = rdg->context->settings->GatewayHostname;
++	if (hostname && (hostname[0] != '\0'))
++		(void)SSL_set_tlsext_host_name(sc->ssl, hostname);
++
++	SSL_set_connect_state(sc->ssl);
++	rdg->scTls = sc;
++	rc = TRUE;
++
++fail:
++	X509_free(cert);
++	EVP_PKEY_free(key);
++	if (!rc && sc)
++		rdg_sc_tls_free(sc);
++	return rc;
++}
++
++static BOOL rdg_send_extauth_sc(rdpRdg* rdg, const BYTE* token, size_t length)
++{
++	BOOL status = FALSE;
++	wStream* s = nullptr;
++	UINT32 packetSize = 0;
++
++	if (length > UINT16_MAX)
++		return FALSE;
++
++	packetSize = 8 + 4 + 2 + (UINT32)length;
++	s = Stream_New(nullptr, packetSize);
++	if (!s)
++		return FALSE;
++
++	Stream_Write_UINT16(s, PKT_TYPE_EXTENDED_AUTH_MSG); /* Type (2 bytes) */
++	Stream_Write_UINT16(s, 0);                          /* Reserved (2 bytes) */
++	Stream_Write_UINT32(s, packetSize);                 /* PacketLength (4 bytes) */
++	Stream_Write_UINT32(s, ERROR_SUCCESS);              /* Error code */
++	Stream_Write_UINT16(s, (UINT16)length);
++	Stream_Write(s, token, length);
++
++	Stream_SealLength(s);
++	status = rdg_write_packet(rdg, s);
++	Stream_Free(s, TRUE);
++	return status;
++}
++
++static BOOL rdg_sc_flush(rdpRdg* rdg)
++{
++	rdg_sc_tls* sc = rdg->scTls;
++	BYTE buffer[16384];
++
++	WINPR_ASSERT(sc);
++	for (;;)
++	{
++		const int rc = BIO_read(sc->wbio, buffer, sizeof(buffer));
++		if (rc <= 0)
++			return TRUE;
++		if (!rdg_send_extauth_sc(rdg, buffer, (size_t)rc))
++			return FALSE;
++	}
++}
++
++static BOOL rdg_sc_send_auth_token(rdpRdg* rdg)
++{
++	rdg_sc_tls* sc = rdg->scTls;
++	GUID guid = WINPR_C_ARRAY_INIT;
++	char guidstr[64] = WINPR_C_ARRAY_INIT;
++	char text[256] = WINPR_C_ARRAY_INIT;
++	BYTE buffer[512] = WINPR_C_ARRAY_INIT;
++	size_t len = 0;
++	const char* envGuid = getenv("FREERDP_RDG_SC_GUID");
++
++	WINPR_ASSERT(rdg);
++	WINPR_ASSERT(sc);
++	if (!rdg->rdgConnectionId)
++		return FALSE;
++
++	if (envGuid && (envGuid[0] != '\0'))
++	{
++		(void)snprintf(text, sizeof(text), "%s:%s", rdg->rdgConnectionId, envGuid);
++	}
++	else
++	{
++		if (UuidCreate(&guid) != RPC_S_OK)
++			return FALSE;
++		if (!guid2str(&guid, guidstr, sizeof(guidstr)))
++			return FALSE;
++		(void)snprintf(text, sizeof(text), "%s:%s", rdg->rdgConnectionId, guidstr);
++	}
++	len = strlen(text);
++	if ((len * 2) + 2 > sizeof(buffer))
++		return FALSE;
++
++	/* The gateway expects the RDG connection id and a client session GUID as a
++	 * NUL terminated UTF-16LE string over the smart card TLS channel. */
++	for (size_t i = 0; i < len; i++)
++	{
++		buffer[2 * i] = (BYTE)text[i];
++		buffer[2 * i + 1] = 0;
++	}
++	buffer[2 * len] = 0;
++	buffer[2 * len + 1] = 0;
++
++	if (SSL_write(sc->ssl, buffer, (int)((len * 2) + 2)) <= 0)
++		return FALSE;
++
++	WLog_Print(rdg->log, WLOG_DEBUG, "RDG SC: sent connection binding token (%" PRIuz " bytes)",
++	           (len * 2) + 2);
++	return rdg_sc_flush(rdg);
++}
++
++static BOOL rdg_sc_step(rdpRdg* rdg)
++{
++	rdg_sc_tls* sc = rdg->scTls;
++	char error[256] = { 0 };
++
++	WINPR_ASSERT(sc);
++	const int rc = SSL_do_handshake(sc->ssl);
++	if (!rdg_sc_flush(rdg))
++		return FALSE;
++
++	if (rc == 1)
++	{
++		WLog_Print(rdg->log, WLOG_INFO, "RDG smart card TLS handshake completed");
++		sc->handshakeDone = TRUE;
++		/* Send the connection binding token; the tunnel is created once the gateway
++		 * acknowledges it with an empty extended authentication packet. */
++		return rdg_sc_send_auth_token(rdg);
++	}
++
++	const int err = SSL_get_error(sc->ssl, rc);
++	if (err == SSL_ERROR_WANT_READ)
++		return TRUE;
++
++	const unsigned long code = ERR_get_error();
++	ERR_error_string_n(code, error, sizeof(error));
++	WLog_Print(rdg->log, WLOG_ERROR, "RDG smart card TLS handshake failed: %d (%s)", err, error);
++	return FALSE;
++}
++
++static BOOL rdg_sc_start(rdpRdg* rdg)
++{
++	if (rdg->scTls)
++		return rdg_sc_step(rdg);
++
++	if (!rdg_sc_init(rdg))
++		return FALSE;
++
++	return rdg_sc_step(rdg);
++}
++
++static BOOL rdg_process_extauth_sc(rdpRdg* rdg, wStream* s)
++{
++	INT32 errorCode = 0;
++	UINT16 authBlobLen = 0;
++	rdg_sc_tls* sc = rdg->scTls;
++
++	WINPR_ASSERT(rdg);
++	if (!sc)
++	{
++		WLog_Print(rdg->log, WLOG_ERROR, "Unexpected smart card extended authentication packet");
++		return FALSE;
++	}
++
++	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 6))
++		return FALSE;
++
++	Stream_Read_INT32(s, errorCode);
++	Stream_Read_UINT16(s, authBlobLen);
++
++	if (errorCode != ERROR_SUCCESS)
++	{
++		WLog_Print(rdg->log, WLOG_ERROR, "Smart card extended authentication failed with error 0x%08X",
++		           WINPR_CXX_COMPAT_CAST(UINT32, errorCode));
++		return FALSE;
++	}
++
++	if (authBlobLen > 0)
++	{
++		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, authBlobLen))
++			return FALSE;
++
++		const BYTE* data = Stream_Pointer(s);
++		if (BIO_write(sc->rbio, data, authBlobLen) != authBlobLen)
++			return FALSE;
++		Stream_Seek(s, authBlobLen);
++	}
++
++	if (sc->handshakeDone && (authBlobLen == 0))
++	{
++		WLog_Print(rdg->log, WLOG_INFO,
++		           "RDG smart card authentication acknowledged, creating tunnel");
++		return rdg_send_tunnel_request(rdg);
++	}
++
++	return rdg_sc_step(rdg);
++}
++
++#else /* OPENSSL_VERSION_NUMBER < 0x30000000L */
++
++static void rdg_sc_tls_free(rdg_sc_tls* sc)
++{
++	(void)sc;
++}
++
++static BOOL rdg_sc_start(rdpRdg* rdg)
++{
++	WLog_Print(rdg->log, WLOG_ERROR, "RDG smart card authentication requires OpenSSL 3");
++	return FALSE;
++}
++
++static BOOL rdg_process_extauth_sc(rdpRdg* rdg, wStream* s)
++{
++	WLog_Print(rdg->log, WLOG_ERROR, "RDG smart card authentication requires OpenSSL 3");
++	return FALSE;
++}
++
++#endif
++
+ WINPR_ATTR_NODISCARD
+ static BOOL rdg_send_tunnel_authorization(rdpRdg* rdg)
+ {
+@@ -879,6 +1411,9 @@
+ 	if (rdg->extAuth == HTTP_EXTENDED_AUTH_SSPI_NTLM)
+ 		return rdg_send_extauth_sspi(rdg);
+ 
++	if (rdg->extAuth == HTTP_EXTENDED_AUTH_SC)
++		return rdg_sc_start(rdg);
++
+ 	return rdg_send_tunnel_request(rdg);
+ }
+ 
+@@ -1201,6 +1736,9 @@
+ 	Stream_Seek_UINT16(s); /* reserved */
+ 	Stream_Read_UINT32(s, packetLength);
+ 
++	WLog_Print(rdg->log, WLOG_DEBUG, "RDG packet received: type=%s length=%" PRIu32,
++	           rdg_pkt_type_to_string(type), packetLength);
++
+ 	if (Stream_Length(s) < packetLength)
+ 	{
+ 		WLog_Print(rdg->log, WLOG_ERROR, "Short packet %" PRIuz ", expected %" PRIu32,
+@@ -1232,7 +1770,10 @@
+ 			break;
+ 
+ 		case PKT_TYPE_EXTENDED_AUTH_MSG:
+-			status = rdg_process_extauth_sspi(rdg, s);
++			if (rdg->extAuth == HTTP_EXTENDED_AUTH_SC)
++				status = rdg_process_extauth_sc(rdg, s);
++			else
++				status = rdg_process_extauth_sspi(rdg, s);
+ 			break;
+ 
+ 		default:
+@@ -2357,6 +2898,9 @@
+ 	if (settings->GatewayAccessToken)
+ 		rdg->extAuth = HTTP_EXTENDED_AUTH_PAA;
+ 
++	if (rdg_sc_enabled())
++		rdg->extAuth = HTTP_EXTENDED_AUTH_SC;
++
+ 	rdg->tlsOut = freerdp_tls_new(rdg->context);
+ 
+ 	if (!rdg->tlsOut)
+@@ -2376,6 +2920,19 @@
+ 	if (UuidFromStringA(settings->CorrelationId, &guid) != RPC_S_OK)
+ 		goto rdg_alloc_error;
+ 
++	GUID rdgConnectionGuid = WINPR_C_ARRAY_INIT;
++	char rdgConnectionId[64] = WINPR_C_ARRAY_INIT;
++	char rdgConnectionIdHeader[80] = WINPR_C_ARRAY_INIT;
++	if (UuidCreate(&rdgConnectionGuid) != RPC_S_OK)
++		goto rdg_alloc_error;
++	if (!guid2str(&rdgConnectionGuid, rdgConnectionId, sizeof(rdgConnectionId)))
++		goto rdg_alloc_error;
++	(void)snprintf(rdgConnectionIdHeader, sizeof(rdgConnectionIdHeader), "{%s}",
++	               rdgConnectionId);
++	rdg->rdgConnectionId = _strdup(rdgConnectionIdHeader);
++	if (!rdg->rdgConnectionId)
++		goto rdg_alloc_error;
++
+ 	if (!http_context_set_uri(rdg->http, "/remoteDesktopGateway/") ||
+ 	    !http_context_set_accept(rdg->http, "*/*") ||
+ 	    !http_context_set_cache_control(rdg->http, "no-cache") ||
+@@ -2383,7 +2940,7 @@
+ 	    !http_context_set_connection(rdg->http, "Keep-Alive") ||
+ 	    !http_context_set_user_agent(rdg->http, "MS-RDGateway/1.0") ||
+ 	    !http_context_set_host(rdg->http, rdg->context->settings->GatewayHostname) ||
+-	    !http_context_set_rdg_connection_id(rdg->http) ||
++	    !http_context_set_header(rdg->http, "RDG-Connection-Id", "%s", rdgConnectionIdHeader) ||
+ 	    !http_context_set_rdg_correlation_id(rdg->http, &guid) ||
+ 	    !http_context_enable_websocket_upgrade(
+ 	        rdg->http,
+@@ -2396,6 +2953,12 @@
+ 	{
+ 		switch (rdg->extAuth)
+ 		{
++			case HTTP_EXTENDED_AUTH_SC:
++				if (!http_context_set_rdg_auth_scheme(rdg->http, "SMARTCARD"))
++					goto rdg_alloc_error;
++
++				break;
++
+ 			case HTTP_EXTENDED_AUTH_PAA:
+ 				if (!http_context_set_rdg_auth_scheme(rdg->http, "PAA"))
+ 					goto rdg_alloc_error;
+@@ -2455,6 +3018,9 @@
+ 
+ 	smartcardCertInfo_Free(rdg->smartcard);
+ 
++	rdg_sc_tls_free(rdg->scTls);
++	free(rdg->rdgConnectionId);
++
+ 	websocket_context_free(rdg->transferEncoding.websocket);
+ 
+ 	free(rdg);
