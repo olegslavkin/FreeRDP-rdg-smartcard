@@ -29,7 +29,22 @@ The smart card extended authentication is implemented in
    `CHANNEL_CREATE`) then follows.
 
 The client certificate and private key are loaded from PKCS#11 through the OpenSSL 3
-`pkcs11` provider (`OSSL_STORE`), so any PKCS#11 module and certificate can be used.
+`pkcs11` provider (`OSSL_STORE`, module given by `PKCS11_PROVIDER_MODULE`), so any
+PKCS#11 module and certificate can be used. The certificate chain sent to the gateway is
+built from every certificate the token exposes.
+
+## Other fork changes
+
+Besides the RDG smart card authentication, the fork carries two fixes needed to use it
+with a JaCarta token:
+
+- `winpr/libwinpr/ncrypt/ncrypt_pkcs11.c` — load the PKCS#11 module with
+  `RTLD_DEEPBIND|RTLD_NODELETE` so it binds its own libpcsclite and stays loaded for
+  MIT krb5 PKINIT; enumerate `CKO_CERTIFICATE` objects when the token exposes no
+  `CKO_PUBLIC_KEY` entries; tolerate `CKR_CRYPTOKI_ALREADY_INITIALIZED` and only
+  finalize modules we initialized ourselves.
+- `libfreerdp/core/smartcardlogon.c` — print the slot id as 32 bits in the PKINIT
+  arguments (JaCarta uses slot `0x1ffff`, which `PRIu16` truncated).
 
 Based on upstream `master` at `81515ba76`; the changes were developed and tested
 against FreeRDP `3.33.1` as well.
@@ -42,7 +57,7 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/freerdp-rdg-smartcard" \
   -DWITH_SERVER=OFF -DWITH_WAYLAND=OFF -DWITH_FFMPEG=OFF -DWITH_CUPS=OFF \
   -DWITH_FUSE=OFF -DWITH_SYSTEMD=OFF -DWITH_AAD=OFF -DWITH_JSON_DISABLED=ON \
-  -DWITH_PKCS11=ON -DWITH_PCSC=ON -DWITH_SMARTCARD_PCSC=ON -DWITH_KRB5=ON
+  -DWITH_PKCS11=ON -DWITH_SMARTCARD_PCSC=ON -DWITH_KRB5=ON
 cmake --build build -j"$(nproc)"
 cmake --install build
 ```
@@ -58,10 +73,10 @@ settings/CLI options):
 | Variable | Meaning |
 | --- | --- |
 | `FREERDP_RDG_SC=1` | enable `HTTP_EXTENDED_AUTH_SC` |
-| `FREERDP_RDG_SC_MODULE` | PKCS#11 module used for the inner TLS handshake |
+| `FREERDP_RDG_SC_MODULE` | PKCS#11 module used for the inner TLS handshake; defaults to `JACARTA_PKCS11` if that is set |
 | `FREERDP_RDG_SC_URI` | PKCS#11 URI of the client certificate (`...;type=cert`) |
-| `FREERDP_RDG_SC_GUID` | key container GUID used in the binding token |
-| `FREERDP_RDG_SC_PIN` | smart card PIN (otherwise `systemd-ask-password`) |
+| `FREERDP_RDG_SC_GUID` | key container GUID used in the binding token; required for a real gateway (see the limitations below) |
+| `FREERDP_RDG_SC_PIN` | smart card PIN (otherwise asked via `systemd-ask-password`, falling back to a prompt on `/dev/tty`) |
 
 For the connection to the target, the regular `/smartcard-logon` PKINIT options can be
 used together with a krb5 configuration that points to the RD Gateway KDC proxy.
@@ -69,11 +84,12 @@ used together with a krb5 configuration that points to the RD Gateway KDC proxy.
 ## Known limitations / TODO
 
 - The binding token requires the smart card key container GUID; it is not derivable
-  from PKCS#11 yet and must be supplied (or read from the Windows certificate store,
-  where the minidriver generates it).
-- Environment-variable gating and the `systemd-ask-password` prompt are prototypes;
-  they should become FreeRDP settings/CLI options with the standard authentication
-  callback.
+  from PKCS#11 yet. If `FREERDP_RDG_SC_GUID` is unset a random GUID is sent, which a
+  real gateway rejects (`0x80070005`) — that fallback is only useful for lab/mock
+  setups. Extract the value once on a Windows client (`certutil -store -user My` →
+  `Container:`) and pass it for production use.
+- Environment-variable gating and the PIN prompt are prototypes; they should become
+  FreeRDP settings/CLI options with the standard authentication callback.
 - The inner TLS handshake uses `SSL_VERIFY_NONE`; the outer TLS connection to the
   gateway is verified separately.
 - RD Connection Broker redirection is not implemented; connect to the real session
@@ -88,4 +104,4 @@ used together with a krb5 configuration that points to the RD Gateway KDC proxy.
 
 ## License
 
-The patches keep the upstream Apache-2.0 license.
+The fork keeps the upstream Apache-2.0 license.
