@@ -814,6 +814,18 @@ BOOL freerdp_bitmap_decompress_planar(BITMAP_PLANAR_CONTEXT* WINPR_RESTRICT plan
 		return FALSE;
 	}
 
+	if (nXDst >= nDstWidth)
+	{
+		WLog_ERR(TAG, "Invalid argument nXDst=%" PRIu32 " >= nDstWidth=%" PRIu32, nXDst, nDstWidth);
+		return FALSE;
+	}
+
+	if (nYDst >= nDstHeight)
+	{
+		WLog_ERR(TAG, "Invalid argument nXDst=%" PRIu32 " >= nDstWidth=%" PRIu32, nXDst, nDstWidth);
+		return FALSE;
+	}
+
 	const BYTE FormatHeader = *srcp++;
 	const BYTE cll = (FormatHeader & PLANAR_FORMAT_HEADER_CLL_MASK);
 	const BYTE cs = (FormatHeader & PLANAR_FORMAT_HEADER_CS) != 0;

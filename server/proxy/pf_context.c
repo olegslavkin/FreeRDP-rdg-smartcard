@@ -73,6 +73,9 @@ static BOOL dyn_intercept(pServerContext* ps, const char* name)
 		return TRUE;
 	if (!cfg->AudioInput)
 		return TRUE;
+	/* Mouse input might also arrive via the ainput dynamic channel */
+	if (!cfg->Mouse)
+		return TRUE;
 	if (!cfg->Multitouch)
 		return TRUE;
 	if (!cfg->VideoRedirection)
@@ -374,9 +377,9 @@ error:
 void proxy_data_set_client_context(proxyData* pdata, pClientContext* context)
 {
 	WINPR_ASSERT(pdata);
-	WINPR_ASSERT(context);
 	pdata->pc = (rdpContext*)context;
-	context->pdata = pdata;
+	if (context)
+		context->pdata = pdata;
 }
 
 pClientContext* proxy_data_get_client_context(proxyData* pdata)
