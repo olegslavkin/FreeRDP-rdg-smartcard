@@ -38,7 +38,6 @@
 #endif
 
 #include "shadow.h"
-#include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
 
 #define TAG CLIENT_TAG("shadow")
@@ -312,6 +311,8 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 	if (!freerdp_settings_set_uint32(
 	        settings, FreeRDP_RemoteFxRlgrMode,
 	        freerdp_settings_get_uint32(srvSettings, FreeRDP_RemoteFxRlgrMode)))
+		return FALSE;
+	if (!freerdp_settings_set_bool(settings, FreeRDP_WaitForOutputBufferFlush, FALSE))
 		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_BitmapCacheV3Enabled, TRUE))
 		return FALSE;
@@ -1579,7 +1580,7 @@ static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcDat
 			cmd->codecId = RDPGFX_CODECID_HEVC444;
 
 		// TODO: Extract NAL
-		const UINT32 nalArray[1] = { hevc.length };
+		UINT32 nalArray[1] = { hevc.length };
 		hevc.cbNalSizes = sizeof(nalArray);
 		hevc.nalSize = nalArray;
 		cmd->extra = (void*)&hevc;
@@ -1702,8 +1703,19 @@ static BOOL shadow_client_send_avc420(rdpShadowClient* client, const BYTE* pSrcD
 		return FALSE;
 	}
 
-	/* rc > 0 means new data */
-	if (rc > 0)
+	if (rc == 2)
+	{
+		/* Rate control deferred this input. Put the damage back into the
+		 * surface region: capture backends treat a non-empty region as pending
+		 * work and publish another frame even when the desktop itself does not
+		 * change again. The caller holds the surface lock while encoding. */
+		rdpShadowSurface* surface =
+		    client->inLobby ? client->server->lobby : client->server->surface;
+		if (surface &&
+		    !region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion), &regionRect))
+			return FALSE;
+	}
+	else if (rc > 0)
 	{
 		cmd->codecId = RDPGFX_CODECID_AVC420;
 		cmd->extra = (void*)&avc420;
@@ -1735,6 +1747,7 @@ static BOOL shadow_client_send_rfx(rdpShadowClient* client, const BYTE* pSrcData
 
 	UINT error = CHANNEL_RC_OK;
 	BOOL rc = 0;
+	RFX_RECT rect = WINPR_C_ARRAY_INIT;
 
 	if (shadow_encoder_prepare(encoder, FREERDP_CODEC_REMOTEFX) < 0)
 	{
@@ -1757,51 +1770,12 @@ static BOOL shadow_client_send_rfx(rdpShadowClient* client, const BYTE* pSrcData
 	WINPR_ASSERT(cmd->top <= UINT16_MAX);
 	WINPR_ASSERT(cmd->right <= UINT16_MAX);
 	WINPR_ASSERT(cmd->bottom <= UINT16_MAX);
+	rect.x = (UINT16)cmd->left;
+	rect.y = (UINT16)cmd->top;
+	rect.width = WINPR_ASSERTING_INT_CAST(UINT16, cmd->right - cmd->left);
+	rect.height = WINPR_ASSERTING_INT_CAST(UINT16, cmd->bottom - cmd->top);
 
-	/* GFX RFX dirty tile skipping: split the dirty rect onto the 64x64
-	 * surface tile grid and compare each tile against the encoder snapshot
-	 * of the last encoded content (shadow_rfx_dirty.c). Only tiles whose
-	 * content changed are passed to the RFX encoder. A missing or
-	 * mismatching snapshot (first frame, ResetGraphics, resize, new client)
-	 * treats every tile as changed and degrades to full encoding. */
-	{
-		UINT16 numRects = 0;
-		RFX_RECT* rects = nullptr;
-
-		if (shadow_rfx_plan_tiles(encoder, pSrcData, nSrcStep, cmd, nWidth, nHeight, &rects,
-		                          &numRects) < 0)
-		{
-			WLog_ERR(TAG, "shadow_rfx_plan_tiles failed");
-			Stream_Free(s, TRUE);
-			free(rects);
-			return FALSE;
-		}
-
-		if (numRects == 0)
-		{
-			/* Every tile of this frame is byte-identical to the last encoded
-			 * content: skip the whole frame (no surface command: StartFrame/
-			 * EndFrame are sent paired with SurfaceFrameCommand, so no
-			 * dangling frame semantics). The frame has no frame id yet:
-			 * wrapRdpgfxSurfaceFrameCommand assigns one only to a frame it
-			 * sends. */
-			Stream_Free(s, TRUE);
-			free(rects);
-			return TRUE;
-		}
-
-		rc = rfx_compose_message(encoder->rfx, s, rects, numRects, pSrcData, nWidth, nHeight,
-		                         nSrcStep);
-
-		if (rc)
-		{
-			const size_t pos = Stream_GetPosition(s);
-			shadow_rfx_commit_tiles(encoder, pSrcData, nSrcStep, rects, numRects,
-			                        WINPR_ASSERTING_INT_CAST(UINT32, pos));
-		}
-
-		free(rects);
-	}
+	rc = rfx_compose_message(encoder->rfx, s, &rect, 1, pSrcData, nWidth, nHeight, nSrcStep);
 
 	if (!rc)
 	{
@@ -2077,10 +2051,6 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 			if (!rfx_context_reset(encoder->rfx, nWidth, nHeight))
 				return FALSE;
 		}
-		/* After ResetGraphics the client surface has no dependable state:
-		 * invalidate the RFX dirty skip snapshot so the next frame is
-		 * encoded in full. */
-		shadow_rfx_invalidate_snapshot(encoder);
 		client->first_frame = FALSE;
 	}
 
@@ -3339,6 +3309,74 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	encoder->statsLogged = now;
 }
 
+/* How often the output a client has not taken yet is written on: nothing signals that its socket
+ * takes more. */
+#define SHADOW_OUTPUT_DRAIN_INTERVAL_MS 10u
+
+/* A client that takes nothing is disconnected by TCP after TcpAckTimeout. One that takes a little
+ * now and then is not, and what is no frame (sound, pointer, channel data) is still written for
+ * it: when its output has not drained once in this time it is disconnected here. */
+#define SHADOW_OUTPUT_BLOCKED_TIMEOUT_MS 30000u
+
+/* Output flow control: TRUE when this round's frame must wait. The writes of a client do not wait
+ * for the peer (see shadow_client_context_new), what the socket does not take stays in the output
+ * buffer of the transport. No new frame is added to it until it is empty: the damage waits in the
+ * client's region, as it does for the GFX flow control. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_output_blocked(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	freerdp_peer* peer = client->context.peer;
+	WINPR_ASSERT(peer);
+	WINPR_ASSERT(peer->IsWriteBlocked);
+
+	/* the sound thread writes with this lock: a write in progress looks like no output left */
+	EnterCriticalSection(&client->vcmLock);
+	const BOOL blocked = peer->IsWriteBlocked(peer);
+	LeaveCriticalSection(&client->vcmLock);
+	return blocked;
+}
+
+/* Writes on with the output the client has not taken yet. blockedSince: the tick since when
+ * there has always been some left, 0 when there is none.
+ *
+ * @return FALSE when the client must be disconnected */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_drain_output(rdpShadowClient* client, UINT64* blockedSince)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(blockedSince);
+	freerdp_peer* peer = client->context.peer;
+	WINPR_ASSERT(peer);
+	WINPR_ASSERT(peer->DrainOutputBuffer);
+
+	/* the lock: see shadow_client_output_blocked */
+	EnterCriticalSection(&client->vcmLock);
+	const int blocked = peer->DrainOutputBuffer(peer);
+	LeaveCriticalSection(&client->vcmLock);
+	if (blocked < 0)
+	{
+		WLog_ERR(TAG, "Failed to write the buffered output");
+		return FALSE;
+	}
+	if (blocked == 0)
+	{
+		*blockedSince = 0;
+		return TRUE;
+	}
+
+	const UINT64 now = GetTickCount64();
+	if (*blockedSince == 0)
+		*blockedSince = now;
+	if (now - *blockedSince >= SHADOW_OUTPUT_BLOCKED_TIMEOUT_MS)
+	{
+		WLog_WARN(TAG, "the client did not take its output for %u ms, disconnecting",
+		          SHADOW_OUTPUT_BLOCKED_TIMEOUT_MS);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
 {
@@ -3361,6 +3399,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	/* This should only be visited in client thread */
 	SHADOW_GFX_STATUS gfxstatus = WINPR_C_ARRAY_INIT;
 	BOOL dispTried = FALSE;
+	UINT64 outputBlockedSince = 0;
 	rdpUpdate* update = nullptr;
 
 	WINPR_ASSERT(client);
@@ -3477,6 +3516,15 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		                  SOFTSYNC_TCP_TO_UDP) != 0;
 		if (udp && (timeout > 1000))
 			timeout = 1000;
+		/* Output the client has not taken yet is written on, now and again soon. Once it is
+		 * gone the frame that waited for that goes out without another wait. */
+		const BOOL outputBlocked = (outputBlockedSince != 0);
+		if (!shadow_client_drain_output(client, &outputBlockedSince))
+			goto fail;
+		if (outputBlockedSince != 0)
+			timeout = MIN(timeout, SHADOW_OUTPUT_DRAIN_INTERVAL_MS);
+		else if (outputBlocked)
+			timeout = 0;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
 
 		if (status == WAIT_FAILED)
@@ -3520,7 +3568,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 						break;
 					}
 				}
-				else if (shadow_client_gfx_must_wait(client, &gfxstatus))
+				else if (shadow_client_output_blocked(client) ||
+				         shadow_client_gfx_must_wait(client, &gfxstatus))
 				{
 					/* the client is behind: keep the damage for when it caught up */
 					if (!shadow_client_no_surface_update(client, &gfxstatus))
@@ -3659,9 +3708,10 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 #endif
 
-		/* an acknowledgement (or a stall) let the waiting damage go: one frame of the surface as
-		 * it is now, not the frames that were skipped */
+		/* an acknowledgement (or a stall), or the output that drained, let the waiting damage
+		 * go: one frame of the surface as it is now, not the frames that were skipped */
 		if (client->encoder->gfxHeld && client->activated && !client->suppressOutput &&
+		    !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
 			if (!shadow_client_send_surface_update(client, &gfxstatus))
@@ -3752,6 +3802,16 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 fail:
 
+	/* This thread never consumes another frame once it enters teardown. Release
+	 * its subscriber before channel shutdown: shutdown writes may block on a
+	 * stalled peer, and keeping the subscription would make every frame round
+	 * wait for a client that can no longer consume it. */
+	if (UpdateSubscriber)
+	{
+		shadow_multiclient_release_subscriber(UpdateSubscriber);
+		UpdateSubscriber = nullptr;
+	}
+
 	/* The sound thread uses the channels: stop it first */
 	shadow_client_sound_thread_stop(client);
 
@@ -3781,12 +3841,6 @@ fail:
 	}
 
 	shadow_client_channels_free(client);
-
-	if (UpdateSubscriber)
-	{
-		shadow_multiclient_release_subscriber(UpdateSubscriber);
-		UpdateSubscriber = nullptr;
-	}
 
 	if (peer->connected && subsystem->ClientDisconnect)
 	{
@@ -3838,17 +3892,17 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	}
 #endif
 
-	if (!(client->thread = CreateThread(nullptr, 0, shadow_client_thread, client, 0, nullptr)))
+	/* The client thread owns peer and its context (client) from the moment it exists and
+	 * frees both when the connection ends: do not touch either of them after this call. */
+	HANDLE hThread = CreateThread(nullptr, 0, shadow_client_thread, client, 0, nullptr);
+	if (!hThread)
 	{
 		freerdp_peer_context_free(peer);
 		return FALSE;
 	}
-	else
-	{
-		/* Close the thread handle to make it detached. */
-		(void)CloseHandle(client->thread);
-		client->thread = nullptr;
-	}
+
+	/* Close the thread handle to make it detached. */
+	(void)CloseHandle(hThread);
 
 	return TRUE;
 }

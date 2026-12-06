@@ -171,6 +171,10 @@ struct rdp_rdg
 	size_t nextDataLengthRead;
 };
 
+static const char RDG_METHOD_OUT_DATA[] = "RDG_OUT_DATA";
+/* RFC 6455 4.1 requires GET for a websocket upgrade, some HTTP proxies reject anything else */
+static const char RDG_METHOD_WEBSOCKET[] = "GET";
+
 enum
 {
 	RDG_CLIENT_STATE_INITIAL,
@@ -407,7 +411,11 @@ static int rdg_socket_read(BIO* bio, rdpContext* context, BYTE* pBuffer, size_t 
 {
 	WINPR_ASSERT(encodingContext != nullptr);
 	if (size > INT32_MAX)
+	{
+		/* fatal, callers must not take a stale retry flag for a blocked read */
+		BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 		return -1;
+	}
 
 	if (encodingContext->isWebsocketTransport)
 		return websocket_context_read(encodingContext->websocket, bio, pBuffer, size);
@@ -422,6 +430,7 @@ static int rdg_socket_read(BIO* bio, rdpContext* context, BYTE* pBuffer, size_t 
 		default:
 			WLog_ERR(TAG, "Unknown HTTP transfer encoding %u, aborting",
 			         encodingContext->httpTransferEncoding);
+			BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 			return -1;
 	}
 }
@@ -621,7 +630,7 @@ static BOOL rdg_send_tunnel_request(rdpRdg* rdg)
 
 fail:
 	Stream_Free(s, TRUE);
-	free(PAACookie);
+	winpr_znfree(PAACookie, PAACookie ? PAACookieLen * sizeof(WCHAR) : 0);
 
 	if (status)
 	{
@@ -1957,11 +1966,14 @@ static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, U
 WINPR_ATTR_NODISCARD
 static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* method,
                                           const char* peerAddress, UINT32 timeout,
-                                          BOOL* rpcFallback)
+                                          BOOL* rpcFallback, UINT16* httpStatus)
 {
 	char buffer[64] = WINPR_C_ARRAY_INIT;
 	HttpResponse* response = nullptr;
+	const BOOL isWebsocketMethod = (strcmp(method, RDG_METHOD_WEBSOCKET) == 0);
 
+	WINPR_ASSERT(httpStatus);
+	*httpStatus = 0;
 	if (!rdg_tls_connect(rdg, tls, peerAddress, timeout))
 		return FALSE;
 
@@ -1989,6 +2001,7 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 		(void)http_response_extract_cookies(response, rdg->http);
 
 		const UINT16 StatusCode = http_response_get_status_code(response);
+		*httpStatus = StatusCode;
 		switch (StatusCode)
 		{
 			case HTTP_STATUS_GONE:
@@ -2082,6 +2095,7 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 	}
 
 	const UINT16 statusCode = http_response_get_status_code(response);
+	*httpStatus = statusCode;
 	const size_t bodyLength = http_response_get_body_length(response);
 	const TRANSFER_ENCODING encoding = http_response_get_transfer_encoding(response);
 	const BOOL isWebsocket = http_response_is_websocket(rdg->http, response);
@@ -2092,6 +2106,12 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 	switch (statusCode)
 	{
 		case HTTP_STATUS_OK:
+			if (isWebsocketMethod)
+			{
+				/* GET is only usable as a websocket upgrade, there is no OUT channel to carry on */
+				http_response_free(response);
+				return FALSE;
+			}
 			/* old rdg endpoint without websocket support, don't request websocket for RDG_IN_DATA
 			 */
 			http_context_enable_websocket_upgrade(rdg->http, FALSE);
@@ -2109,14 +2129,14 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 				 * webserver is broken, a fallback may be possible here
 				 * but only if already tested with oppurtonistic upgrade
 				 */
-				if (http_context_is_websocket_upgrade_enabled(rdg->http))
+				if (!isWebsocketMethod && http_context_is_websocket_upgrade_enabled(rdg->http))
 				{
 					long fd = BIO_get_fd(tls->bio, nullptr);
 					if (fd >= 0)
 						closesocket((SOCKET)fd);
 					http_context_enable_websocket_upgrade(rdg->http, FALSE);
 					return rdg_establish_data_connection(rdg, tls, method, peerAddress, timeout,
-					                                     rpcFallback);
+					                                     rpcFallback, httpStatus);
 				}
 				return FALSE;
 			}
@@ -2139,7 +2159,7 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 			return FALSE;
 	}
 
-	if (strcmp(method, "RDG_OUT_DATA") == 0)
+	if (strcmp(method, RDG_METHOD_OUT_DATA) == 0)
 	{
 		if (encoding == TransferEncodingChunked)
 		{
@@ -2200,17 +2220,71 @@ static BOOL rdg_tunnel_connect(rdpRdg* rdg)
 	return TRUE;
 }
 
+/* RFC 9110: 405 rejects the method for this resource, 501 does not recognize the method at all.
+ * Anything else, including no HTTP answer at all, is not a reason to try another method. */
+static BOOL rdg_is_method_rejected(UINT16 httpStatus)
+{
+	return (httpStatus == HTTP_STATUS_BAD_METHOD) || (httpStatus == HTTP_STATUS_NOT_SUPPORTED);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_establish_out_connection(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
+{
+	WINPR_ASSERT(rdg);
+	WINPR_ASSERT(rdg->context);
+	rdpRdp* rdp = rdg->context->rdp;
+	WINPR_ASSERT(rdp);
+	UINT16 httpStatus = 0;
+
+	/* Reconnecting: the method that worked before is known, do not probe the other one. A gateway
+	 * that is restarting fails both, and the second request could stall until the proxy in front
+	 * of it times out. */
+	if (rdp->rdgOutMethod)
+		return rdg_establish_data_connection(rdg, rdg->tlsOut, rdp->rdgOutMethod, nullptr, timeout,
+		                                     rpcFallback, &httpStatus);
+
+	if (rdg_establish_data_connection(rdg, rdg->tlsOut, RDG_METHOD_OUT_DATA, nullptr, timeout,
+	                                  rpcFallback, &httpStatus))
+	{
+		rdp->rdgOutMethod = RDG_METHOD_OUT_DATA;
+		return TRUE;
+	}
+
+	/* Only retry if the method itself was rejected. A gateway that is down or restarting answers
+	 * with a 5xx or not at all, and would only make the GET request wait for a proxy timeout. */
+	if (!rdg_is_method_rejected(httpStatus) ||
+	    !http_context_is_websocket_upgrade_enabled(rdg->http) || rdg_shall_abort(rdg))
+		return FALSE;
+
+	WLog_Print(rdg->log, WLOG_INFO,
+	           "%s request rejected, retrying the websocket upgrade with a %s request",
+	           RDG_METHOD_OUT_DATA, RDG_METHOD_WEBSOCKET);
+
+	credssp_auth_free(rdg->auth);
+	rdg->auth = nullptr;
+
+	/* rpcFallback stays as decided by the RDG_OUT_DATA answer, GET is not part of [MS-TSGU] */
+	BOOL ignored = FALSE;
+	if (!rdg_establish_data_connection(rdg, rdg->tlsOut, RDG_METHOD_WEBSOCKET, nullptr, timeout,
+	                                   &ignored, &httpStatus))
+		return FALSE;
+
+	rdp->rdgOutMethod = RDG_METHOD_WEBSOCKET;
+	*rpcFallback = FALSE;
+	return TRUE;
+}
+
 BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
 {
 	BOOL status = 0;
 	SOCKET outConnSocket = 0;
 	char* peerAddress = nullptr;
 	BOOL rpcFallbackLocal = FALSE;
+	UINT16 httpStatus = 0;
 
 	WINPR_ASSERT(rdg != nullptr);
 	freerdp_set_last_error(rdg->context, ERROR_SUCCESS);
-	status = rdg_establish_data_connection(rdg, rdg->tlsOut, "RDG_OUT_DATA", nullptr, timeout,
-	                                       &rpcFallbackLocal);
+	status = rdg_establish_out_connection(rdg, timeout, &rpcFallbackLocal);
 
 	if (status)
 	{
@@ -2226,7 +2300,7 @@ BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
 			BIO_get_socket(rdg->tlsOut->underlying, &outConnSocket);
 			peerAddress = freerdp_tcp_get_peer_address(outConnSocket);
 			status = rdg_establish_data_connection(rdg, rdg->tlsIn, "RDG_IN_DATA", peerAddress,
-			                                       timeout, &rpcFallbackLocal);
+			                                       timeout, &rpcFallbackLocal, &httpStatus);
 			free(peerAddress);
 		}
 	}
@@ -2384,10 +2458,17 @@ WINPR_ATTR_NODISCARD
 static BOOL rdg_process_keep_alive_packet(rdpRdg* rdg)
 {
 	int status = -1;
-	wStream* sKeepAlive = nullptr;
 	size_t packetSize = 8;
 
-	sKeepAlive = Stream_New(nullptr, packetSize);
+	/* A write never blocks, what the socket does not accept is queued without limit. Do not
+	 * queue one more answer for every keep alive received while the gateway has not read the
+	 * previous output, what is already pending keeps the connection alive. */
+	BIO* bio = rdg->transferEncoding.isWebsocketTransport ? rdg->tlsOut->bio : rdg->tlsIn->bio;
+	(void)BIO_flush(bio);
+	if (BIO_wpending(bio) > 0)
+		return TRUE;
+
+	wStream* sKeepAlive = Stream_New(nullptr, packetSize);
 
 	if (!sKeepAlive)
 		return FALSE;
@@ -2549,15 +2630,13 @@ static int rdg_read_data_packet(rdpRdg* rdg, BYTE* buffer, size_t size)
 
 			if (status <= 0)
 			{
-				/* bio_rdp_tls_read always returns -1 if no read succeeded.
-				 * but if a retry reason was given pass that on as no data read to the upper layers.
+				/* If a retry reason was given pass that on as no data read to the upper layers.
+				 * Everything else is an error or the end of the stream: bio_rdp_tls_read
+				 * returns 0 without a retry reason after the peer sent a TLS close_notify.
 				 */
-				if (status < 0)
-				{
-					if (BIO_should_retry(rdg->tlsOut->bio))
-						return 0;
-				}
-				return status;
+				if (BIO_should_retry(rdg->tlsOut->bio))
+					return 0;
+				return -1;
 			}
 
 			if ((size_t)status > sizeof(RdgPacketHeader) - rdg->nextHeaderLengthRead)

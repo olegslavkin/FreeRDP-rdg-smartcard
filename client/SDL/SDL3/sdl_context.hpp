@@ -36,6 +36,7 @@
 
 #include <sdl_common_utils.hpp>
 
+#include "sdl_input_mapping.hpp"
 #include "sdl_window.hpp"
 #include "sdl_disp.hpp"
 #include "sdl_clip.hpp"
@@ -155,6 +156,11 @@ class SdlContext
 	[[nodiscard]] bool allWindowsHidden() const;
 	[[nodiscard]] SdlWindow* getFirstWindow();
 
+	/** Shows message in the title of the first session window, or restores that title when
+	 * message is empty.  Can be called from any thread, the title changes on the main thread.
+	 */
+	[[nodiscard]] bool setNotification(const std::string& message);
+
 	[[nodiscard]] bool addDisplayWindow(SDL_DisplayID id);
 	[[nodiscard]] bool removeDisplayWindow(SDL_DisplayID id);
 	[[nodiscard]] bool detectDisplays();
@@ -173,7 +179,24 @@ class SdlContext
 
 	[[nodiscard]] bool moveMouseTo(const SDL_FPoint& pos);
 
-	[[nodiscard]] SDL_FPoint screenToPixel(SDL_WindowID id, const SDL_FPoint& pos);
+	/* Map a position relative to window id, in points, to mouse input coordinates, the same way
+	 * for desktop and RemoteApp windows; see sdl_window_to_input. During capture the window
+	 * under the position is used, while the event keeps its window ID for input focus and
+	 * capture ownership. delta, if given, is a relative motion, mapped with window id's scale.
+	 * Returns false if id is not a session window. */
+	[[nodiscard]] bool screenToRdp(SDL_WindowID id, const SDL_FPoint& pos, SDL_FPoint& rpos,
+	                               SDL_FPoint* delta = nullptr);
+
+	/* Mouse input origin: top left of the bounding box of the monitor layout sent to the server. */
+	[[nodiscard]] SDL_Point inputOrigin() const;
+	/* The session's windows for pointer mapping: desktop and RemoteApp windows alike. source is
+	 * set to the index of window id, or left empty if id is not a session window. Hidden windows
+	 * other than id are left out. */
+	[[nodiscard]] std::vector<SdlInputWindow> inputWindows(SDL_WindowID id, const SDL_Point& origin,
+	                                                       std::optional<size_t>& source);
+	/* Local bounds and pixel density of an SDL window, for pointer mapping. */
+	[[nodiscard]] static SdlInputWindow inputWindowGeometry(SDL_Window* window,
+	                                                        SDL_Renderer* renderer);
 
 	[[nodiscard]] SDL_FPoint pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos);
 	[[nodiscard]] SDL_FRect pixelToScreen(SDL_WindowID id, const SDL_FRect& pos,
@@ -215,10 +238,7 @@ class SdlContext
 	[[nodiscard]] static BOOL endPaint(rdpContext* context);
 	[[nodiscard]] static DWORD WINAPI rdpThreadRun(SdlContext* sdl);
 
-	[[nodiscard]] bool eventToPixelCoordinates(SDL_WindowID id, SDL_Event& ev);
-
 	[[nodiscard]] SDL_FPoint applyLocalScaling(const SDL_FPoint& val) const;
-	void removeLocalScaling(float& x, float& y) const;
 
 	[[nodiscard]] bool handleEvent(const SDL_WindowEvent& ev);
 	[[nodiscard]] bool handleEvent(const SDL_DisplayEvent& ev);
@@ -239,8 +259,6 @@ class SdlContext
 	[[nodiscard]] int sdl_client_thread_run(std::string& error_msg);
 
 	[[nodiscard]] int error_info_to_error(DWORD* pcode, char** msg, size_t* len) const;
-
-	void applyMonitorOffset(SDL_WindowID window, float& x, float& y) const;
 
 	void updateDisplayOffsets();
 	void updateMonitorDataFromOffsets();
@@ -291,6 +309,13 @@ class SdlContext
 	SdlRail _rail;
 
 	SdlConnectionDialogWrapper _dialog;
+
+	void updateNotification();
+	std::mutex _notificationLock;
+	std::string _notification; /* under _notificationLock */
+	/* main thread only: the window showing the notification, and its title before that */
+	SDL_WindowID _notificationWindow = 0;
+	std::string _notificationSavedTitle;
 
 	std::map<SDL_DisplayID, rdpMonitor> _displays;
 	std::map<SDL_WindowID, SdlWindow> _windows;

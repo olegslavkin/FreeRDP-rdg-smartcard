@@ -641,13 +641,8 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
 	if (mime_is_file(mime))
 		cmp = s_type_FileGroupDescriptorW;
 
-	for (auto& format : _serverFormats)
-	{
-		if (!format.formatName())
-			continue;
-		if (cmp == format.formatName())
-			return format.formatId();
-	}
+	if (const auto formatId = sdl_clip_format_selection::formatIdForName(_serverFormats, cmp))
+		return formatId;
 
 	if (mime_is_image(mime) || mime_is_bmp(mime))
 	{
@@ -662,10 +657,10 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
 			    (mime_is_image(format.formatName()) || mime_is_bmp(format.formatName())))
 				named = format.formatId();
 		}
-		return named ? named : CF_DIB;
+		return named;
 	}
 	if (mime_is_text(mime))
-		return CF_UNICODETEXT;
+		return sdl_clip_format_selection::textFormat(_serverFormats);
 
 	return 0;
 }
@@ -737,15 +732,9 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 		if (format->formatName)
 		{
 			if (strcmp(format->formatName, s_type_HtmlFormat) == 0)
-			{
-				text = TRUE;
 				html = TRUE;
-			}
 			else if (strcmp(format->formatName, s_type_FileGroupDescriptorW) == 0)
-			{
 				file = TRUE;
-				text = TRUE;
-			}
 			else if (mime_is_image(format->formatName) || mime_is_bmp(format->formatName))
 			{
 				/* e.g. GNOME Remote Desktop offers image/png alone for PNG-only sources */
@@ -1252,11 +1241,18 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		auto cache = clip->_cache_data.find(mime_type);
 		if (cache != clip->_cache_data.end())
 		{
+			clip->_returned_data = cache->second.ptr;
 			*size = cache->second.size;
 			return cache->second.ptr.get();
 		}
 
 		auto formatID = clip->serverIdForMime(mime_type);
+		if (formatID == 0)
+		{
+			WLog_Print(clip->_log, WLOG_DEBUG, "server did not announce a format for mime type %s",
+			           mime_type);
+			return nullptr;
+		}
 
 		/* Can we convert the data from existing formats in the clibpard? */
 		uint32_t fsize = 0;
@@ -1272,6 +1268,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			auto fcache = clip->_cache_data.find(mime_type);
 			if (fcache != clip->_cache_data.end())
 			{
+				clip->_returned_data = fcache->second.ptr;
 				*size = fcache->second.size;
 				return fcache->second.ptr.get();
 			}
@@ -1347,6 +1344,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			if (mime_is_text(mime_type))
 				len = textLength(data, len);
 			clip->_cache_data.emplace(mime_type, cache_entry{ len, ptr });
+			clip->_returned_data = ptr;
 			*size = len;
 			return ptr.get();
 		}
@@ -1362,6 +1360,7 @@ void sdlClip::ClipCleanCb(void* userdata)
 	ClipboardLockGuard give_me_a_name(clip->_system);
 	std::scoped_lock lock(clip->_lock);
 	ClipboardEmpty(clip->_system);
+	clip->_returned_data.reset();
 }
 
 bool sdlClip::mime_is_file(const std::string& mime)
@@ -1452,24 +1451,6 @@ bool ClipRequest::success() const
 void ClipRequest::setSuccess(bool status)
 {
 	_success = status;
-}
-
-CliprdrFormat::CliprdrFormat(uint32_t formatID, const char* formatName) : _formatID(formatID)
-{
-	if (formatName)
-		_formatName = formatName;
-}
-
-uint32_t CliprdrFormat::formatId() const
-{
-	return _formatID;
-}
-
-const char* CliprdrFormat::formatName() const
-{
-	if (_formatName.empty())
-		return nullptr;
-	return _formatName.c_str();
 }
 
 #if defined(__EMSCRIPTEN__)
